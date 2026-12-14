@@ -571,7 +571,22 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IMessageEditorController,
 		if port == -1:
 			return 443 if url.getProtocol() == "https" else 80
 		return port
-		
+
+	def _is_in_json_data_block(self, response_str, position):
+		"""Detect if position is inside a JSON data block embedded in a <script> tag (e.g., Next.js RSC payloads)."""
+		script_start = response_str.rfind("<script", 0, position)
+		if script_start == -1:
+			return False
+		script_end = response_str.find("</script", position)
+		if script_end != -1 and script_end < position:
+			return False
+		header_snippet = response_str[script_start:script_start + 250]
+		if 'self.__next_f.push' in header_snippet:
+			return True
+		if 'application/ld+json' in header_snippet or 'application/json' in header_snippet:
+			return True
+		return False
+
 	def _test_xss(self, request, headers, param_name, param_value, param_type, original_message):
 		"""
 		Advanced XSS detection with context-aware payload generation.
@@ -640,11 +655,16 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IMessageEditorController,
 		if not positions:
 			return (self.NOT_FOUND, 0, None, "", "")
 
-		# Detect context for each position
+		# Detect context for each position, skipping JSON data blocks (not executable)
 		contexts = []
 		for pos in positions:
+			if self._is_in_json_data_block(decoded_response, pos):
+				continue
 			context_info = self._detect_context(decoded_response, pos)
 			contexts.append(context_info)
+
+		if not contexts:
+			return (self.NOT_FOUND, 0, None, "", "")
 
 		# ---------- Phase 3: Generate and test payloads ----------
 		best_score = 0
@@ -767,10 +787,10 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IMessageEditorController,
 		if comment_start != -1 and comment_end != -1 and comment_start < rel_pos < comment_end:
 			return {'context': 'COMMENT', 'tag_name': '', 'attr_name': ''}
 
-		# 2. Check if inside <script> ... </script>
-		script_start = window.rfind("<script", 0, rel_pos)
-		script_end = window.find("</script", rel_pos)
-		if script_start != -1 and script_end != -1 and script_start < rel_pos < script_end:
+		# 2. Check if inside <script> ... </script> (global search to handle large script blocks)
+		script_start = response_str.rfind("<script", 0, position)
+		script_end = response_str.find("</script", position)
+		if script_start != -1 and script_start < position and (script_end == -1 or position < script_end):
 			return {'context': 'SCRIPT_BLOCK', 'tag_name': 'script', 'attr_name': ''}
 
 		# 3. Check if inside <textarea> ... </textarea>
