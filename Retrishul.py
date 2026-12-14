@@ -1084,6 +1084,24 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IMessageEditorController,
 		
 		return (best_status, best_score, best_attack, best_desc)
 
+	def _display_response_with_search(self, requestResponse, marker_str):
+		"""Display message in the Response tab and set search expression with a valid marker."""
+		if requestResponse is None:
+			return
+		request_bytes = requestResponse.getRequest()
+		response_bytes = requestResponse.getResponse()
+		self._requestViewer.setMessage(request_bytes, True)
+		self._responseViewer.setMessage(response_bytes, False)
+		self._currentlyDisplayedItem = requestResponse
+		self.tabs.setSelectedIndex(2)
+		if not marker_str or response_bytes is None:
+			return
+		response_str = self._helpers.bytesToString(response_bytes)
+		if marker_str not in response_str:
+			return
+		marker_bytes = self._helpers.stringToBytes(marker_str)
+		SwingUtilities.invokeLater(SearchExpressionTask(self._responseViewer, marker_bytes))
+
 	def _get_response_body(self, response_bytes):
 		"""Return the body of an HTTP response, excluding headers."""
 		if response_bytes is None:
@@ -1210,6 +1228,14 @@ class DividerRunnable(Runnable):
 
 	def run(self):
 		self.extender._adjustDivider()
+
+class SearchExpressionTask(Runnable):
+	def __init__(self, editor, marker_bytes):
+		self._editor = editor
+		self._marker_bytes = marker_bytes
+
+	def run(self):
+		self._editor.setSearchExpression(self._marker_bytes)
 
 # Extend JTable to handle cell selection
 class Table(JTable):
@@ -1389,13 +1415,10 @@ class mouseclick(MouseAdapter):
 						self._extender.textfield.setCaretPosition(0)
 						self._extender.selectedreq = sstireqresp[i]
 						self._extender._requestViewer.setMessage(sstireqresp[i].getRequest(), True)
-						self._extender._responseViewer.setMessage(sstireqresp[i].getResponse(), False)
-						self._extender._currentlyDisplayedItem = sstireqresp[i]
 						body_bytes = self._extender._get_response_body(response)
-						if body_bytes is not None:
-							body_str = self._extender._helpers.bytesToString(body_bytes)
-							marker = "ssti_rand_49" if "ssti_rand_49" in body_str else "ssti_rand_"
-							self._extender._responseViewer.setSearchExpression(self._extender._helpers.stringToBytes(marker))
+						body_str = self._extender._helpers.bytesToString(body_bytes) if body_bytes is not None else ""
+						marker = "ssti_rand_49" if "ssti_rand_49" in body_str else "ssti_rand_"
+						self._extender._display_response_with_search(sstireqresp[i], marker)
 										
 				elif str(self.path.getParent()) == "Cross-Site-Scripting":
 					if str(self.path) == parameter[i].getName() and xssreqresp[i] is not None:
@@ -1417,15 +1440,10 @@ class mouseclick(MouseAdapter):
 						self._extender.kit.insertHTML(self._extender.doc, self._extender.doc.getLength(), "Encode output: replace <code>&lt; &gt; &quot; &#39; &amp;</code> with HTML entities. Use context-aware encoding.", 0, 0, None)
 						self._extender.textfield.setCaretPosition(0)
 						self._extender.selectedreq = xssreqresp[i]
-						xssreqresp[i] = self._extender.markHttpMessage(xssreqresp[i], "testtest")
-						self._extender._requestViewer.setMessage(xssreqresp[i].getRequest(), True)
-						self._extender._responseViewer.setMessage(xssreqresp[i].getResponse(), False)
-						self._extender._currentlyDisplayedItem = xssreqresp[i]
-						self._extender._texteditor.setText(xssreqresp[i].getResponse())
 						payload = logEntry._xss_payloads[i] if i < len(logEntry._xss_payloads) else ""
 						marker_match = search(r"XSS_MARKER_\d+_\d+_", payload) if payload else None
-						if marker_match:
-							self._extender._responseViewer.setSearchExpression(self._extender._helpers.stringToBytes(marker_match.group(0)))
+						marker = marker_match.group(0) if marker_match else ""
+						self._extender._display_response_with_search(xssreqresp[i], marker)
 						self._extender.payloadEditor.setText("")
 						if i < len(logEntry._xss_payloads):
 							payload = logEntry._xss_payloads[i]
@@ -1452,15 +1470,13 @@ class mouseclick(MouseAdapter):
 						self._extender.textfield.setCaretPosition(0)
 						self._extender.selectedreq = sqlireqresp[i]
 						response = sqlireqresp[i].getResponse()
-						self._extender._requestViewer.setMessage(sqlireqresp[i].getRequest(), True)
-						self._extender._responseViewer.setMessage(sqlireqresp[i].getResponse(), False)
-						self._extender._currentlyDisplayedItem = sqlireqresp[i]
-						self._extender._texteditor.setText(response)
 						response_str = self._extender._helpers.bytesToString(response)
+						marker = ""
 						for error in self._extender.error_array:
 							if error in response_str:
-								self._extender._responseViewer.setSearchExpression(self._extender._helpers.stringToBytes(error))
+								marker = error
 								break
+						self._extender._display_response_with_search(sqlireqresp[i], marker)
 
 	# Color of Confidence in Description
 	def checkConfidence(self, value):
