@@ -1,4 +1,4 @@
-from burp import ITab, IBurpExtender, IHttpListener, IContextMenuFactory, IMessageEditorController, IHttpRequestResponseWithMarkers, ITextEditor
+from burp import ITab, IBurpExtender, IHttpListener, IContextMenuFactory, IMessageEditorController
 from array import array
 from datetime import datetime
 from threading import Lock
@@ -19,7 +19,7 @@ from java.util.concurrent import Semaphore
 from java.lang import Runnable, Integer, String, Math
 
 # Initialize BurpExtender API to use Extender features
-class BurpExtender(IBurpExtender, ITab, IHttpListener, IMessageEditorController, AbstractTableModel, IContextMenuFactory, IHttpRequestResponseWithMarkers, ITextEditor):
+class BurpExtender(IBurpExtender, ITab, IHttpListener, IMessageEditorController, AbstractTableModel, IContextMenuFactory):
 	def copyPayload(self, event):
 		text = self.payloadEditor.getText()
 		if text:
@@ -1063,10 +1063,16 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IMessageEditorController,
 		
 		return (best_status, best_score, best_attack, best_desc)
 
+	def _get_response_body(self, response_bytes):
+		"""Return the body of an HTTP response, excluding headers."""
+		if response_bytes is None:
+			return None
+		offset = self._helpers.analyzeResponse(response_bytes).getBodyOffset()
+		return response_bytes[offset:]
+
 	def _test_ssti(self, request, headers, param_name, param_value, param_type, original_message):
-		"""SSTI detection with separate payloads for different template engines"""
+		"""SSTI detection with body-only search to avoid header false positives."""
 		rand_str = "ssti_rand_"
-		# Different payloads for different template engines, all with math operation
 		payloads = [
 			"{{7*7}}",		 # Jinja2 / Twig
 			"${7*7}",		 # JSP / Java / Freemarker
@@ -1082,29 +1088,29 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IMessageEditorController,
 		for payload in payloads:
 			full_payload = rand_str + payload
 			
-			if param_type in (0, 1):
-				updated_request = self._buildUpdatedRequest(request, headers, param_name, param_value, param_type, full_payload)
-			else:
-				updated_request = self._buildUpdatedRequest(request, headers, param_name, param_value, param_type, full_payload)
-				if updated_request is None:
-					continue
+			updated_request = self._buildUpdatedRequest(request, headers, param_name, param_value, param_type, full_payload)
+			if updated_request is None:
+				continue
 			
 			attack = self.makeRequest(original_message, updated_request)
 			if attack is None:
 				continue
 			
 			attack = self.markHttpMessage(attack, rand_str)
-			response_str = self._helpers.bytesToString(attack.getResponse())
+			body_bytes = self._get_response_body(attack.getResponse())
+			if body_bytes is None:
+				continue
+			body_str = self._helpers.bytesToString(body_bytes)
 			
 			score = 0
-			if rand_str + "49" in response_str:
-				score = 3  # Strong evidence
+			if rand_str + "49" in body_str:
+				score = 3
 				status = self.FOUND
 				desc = "Parameter <b>%s</b> evaluated <b>7*7</b> to <b>49</b> using payload <b>%s</b>. Template injection confirmed." % (self._helpers.urlDecode(param_name), payload)
-			elif "49" in response_str and rand_str in response_str:
-				score = 2  # Moderate evidence
+			elif search(rand_str + r"\s{1,5}49", body_str):
+				score = 2
 				status = self.CHECK
-				desc = "Parameter <b>%s</b> seems to evaluate expressions. Payload <b>%s</b> produced <b>49</b> in response. Manual check required." % (self._helpers.urlDecode(param_name), payload)
+				desc = "Parameter <b>%s</b> produced <b>49</b> near the marker using payload <b>%s</b>. Manual check required." % (self._helpers.urlDecode(param_name), payload)
 			else:
 				status = self.NOT_FOUND
 				desc = ""
