@@ -575,11 +575,11 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IMessageEditorController,
 	def _test_xss(self, request, headers, param_name, param_value, param_type, original_message):
 		"""
 		Advanced XSS detection with context-aware payload generation.
-		Phase 1: Probe with neutral marker for context detection.
-		Phase 2: Detect reflection context using neutral marker position.
-		Phase 3: Generate and test targeted payloads based on reflected chars and context.
+		Phase 1: Probe for raw character reflection.
+		Phase 2: Detect all reflection contexts (multiple positions).
+		Phase 3: Generate and test targeted payloads for each context.
 		"""
-		# ---------- Phase 1: Probe for raw character reflection ----------
+		# ---------- Phase 1: Probe ----------
 		probe_start = "PROBE_START"
 		probe_end = "PROBE_END"
 		marker_defs = [
@@ -608,71 +608,128 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IMessageEditorController,
 		response_str = self._helpers.bytesToString(response_bytes)
 		decoded_response = self._helpers.urlDecode(response_str)
 
-		start_pos = decoded_response.find(probe_start)
-		if start_pos == -1:
-			return (self.NOT_FOUND, 0, None, "", "")
-
-		reflected_chars = set()
+		# Determine which special characters are reflected raw vs entity
+		raw_chars = set()
+		entity_chars = set()
 		for key, char in marker_defs:
 			marker = "XSS_" + key + "_" + char
-			if marker in decoded_response:
-				reflected_chars.add(char)
+			# Check raw reflection
+			if marker in response_str:
+				raw_chars.add(char)
+			# Check entity-encoded reflection
+			entity_char = char.replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;').replace("'", '&#39;')
+			entity_marker = marker.replace(char, entity_char)
+			if entity_marker in response_str:
+				entity_chars.add(char)
 
+		# Build set of reflected chars (raw or entity)
+		reflected_chars = raw_chars.union(entity_chars)
 		if not reflected_chars:
 			return (self.NOT_FOUND, 0, None, "", "")
 
-		context_info = self._detect_context(decoded_response, start_pos)
-		payloads = self._generate_xss_payloads(context_info, reflected_chars)
+		# ---------- Phase 2: Find ALL reflection positions ----------
+		positions = []
+		start_idx = 0
+		while True:
+			pos = decoded_response.find(probe_start, start_idx)
+			if pos == -1:
+				break
+			positions.append(pos)
+			start_idx = pos + 1
 
+		if not positions:
+			return (self.NOT_FOUND, 0, None, "", "")
+
+		# Detect context for each position
+		contexts = []
+		for pos in positions:
+			context_info = self._detect_context(decoded_response, pos)
+			contexts.append(context_info)
+
+		# ---------- Phase 3: Generate and test payloads ----------
 		best_score = 0
 		best_status = self.NOT_FOUND
 		best_attack = None
 		best_desc = ""
-		best_payload = ""  # <-- NEW: store the actual payload
+		best_payload = ""
 
-		for idx, payload_template in enumerate(payloads):
-			unique_marker = "XSS_MARKER_%d_" % idx
-			final_payload = payload_template.format(
-				marker=unique_marker,
-				tag=context_info.get('tag_name', 'div'),
-				attr=context_info.get('attr_name', '')
-			)
+		for idx, context_info in enumerate(contexts):
+			payloads = self._generate_xss_payloads(context_info, reflected_chars)
 
-			updated_request = self._buildUpdatedRequest(
-				request, headers, param_name, param_value, param_type, final_payload, encode=True
-			)
-			if updated_request is None:
-				continue
-
-			attack = self.makeRequest(original_message, updated_request)
-			if attack is None:
-				continue
-
-			attack_response = attack.getResponse()
-			if attack_response is None:
-				continue
-			attack_response_str = self._helpers.bytesToString(attack_response)
-			decoded_attack = self._helpers.urlDecode(attack_response_str)
-
-			if unique_marker in decoded_attack:
-				score_increment = 2
-				desc = "Payload <b>%s</b> reflected successfully with marker <b>%s</b>." % (
-					self._helpers.urlDecode(final_payload.replace(unique_marker, "")),
-					unique_marker
+			for pidx, payload_template in enumerate(payloads):
+				unique_marker = "XSS_MARKER_%d_%d_" % (idx, pidx)
+				final_payload = payload_template.format(
+					marker=unique_marker,
+					tag=context_info.get('tag_name', 'div'),
+					attr=context_info.get('attr_name', '')
 				)
-				if context_info['context'] in ['QUOTED_ATTR', 'UNQUOTED_ATTR', 'SCRIPT_BLOCK']:
-					score_increment += 1
-				if "alert" in final_payload and "alert" in decoded_attack:
-					score_increment += 1
 
-				best_score += score_increment
-				if score_increment >= 2 and best_attack is None:
-					best_attack = attack
-					best_desc = desc
-					best_payload = final_payload  # <-- NEW: store the successful payload
-			else:
-				continue
+				updated_request = self._buildUpdatedRequest(
+					request, headers, param_name, param_value, param_type, final_payload, encode=True
+				)
+				if updated_request is None:
+					continue
 
+				attack = self.makeRequest(original_message, updated_request)
+				if attack is None:
+					continue
+
+				attack_response = attack.getResponse()
+				if attack_response is None:
+					continue
+				
+				attack_response_str = self._helpers.bytesToString(attack_response)
+				decoded_attack = self._helpers.urlDecode(attack_response_str)
+
+				# Check if marker is reflected RAW
+				if unique_marker in attack_response_str:
+					# Now check if critical characters in the payload are also raw
+					# Extract the payload without the marker
+					clean_payload = final_payload.replace(unique_marker, "")
+					
+					# Determine which critical chars are needed for this payload
+					critical_chars = set()
+					if '<' in clean_payload:
+						critical_chars.add('<')
+					if '>' in clean_payload:
+						critical_chars.add('>')
+					if '"' in clean_payload:
+						critical_chars.add('"')
+					if "'" in clean_payload:
+						critical_chars.add("'")
+					
+					# Check if all critical chars are raw (not entity)
+					all_critical_raw = True
+					for c in critical_chars:
+						if c not in raw_chars:
+							all_critical_raw = False
+							break
+					
+					if not all_critical_raw:
+						# Critical chars are encoded, payload won't execute
+						continue
+					
+					# Success: marker and critical chars are all raw
+					score_increment = 2
+					desc = "Payload <b>%s</b> reflected successfully with marker <b>%s</b>." % (
+						self._helpers.urlDecode(clean_payload),
+						unique_marker
+					)
+					if context_info['context'] in ['QUOTED_ATTR', 'UNQUOTED_ATTR', 'SCRIPT_BLOCK']:
+						score_increment += 1
+					if "alert" in final_payload and "alert" in decoded_attack:
+						score_increment += 1
+
+					best_score += max(1, score_increment)
+					if score_increment >= 2 and best_attack is None:
+						best_attack = attack
+						best_desc = desc
+						best_payload = final_payload
+				else:
+					# Marker not raw, may be entity-encoded
+					continue
+
+		# Determine final status
 		if best_score >= 4:
 			best_status = self.FOUND
 		elif best_score >= 2:
@@ -683,7 +740,7 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IMessageEditorController,
 		if best_attack is None:
 			return (best_status, best_score, probe_response, "Raw chars reflected but no specific payload succeeded. Manual check advised.", "")
 
-		return (best_status, best_score, best_attack, best_desc, best_payload)  # <-- NEW: return best_payload
+		return (best_status, best_score, best_attack, best_desc, best_payload)
 
 	def _detect_context(self, response_str, position):
 		"""
