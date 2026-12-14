@@ -491,28 +491,28 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IMessageEditorController,
 
 			results = [r for r in param_results if r is not None]
 
-			# Process results from parallel tests
+			# Process results from parallel tests (keep lists aligned with parameters for stable indexing)
 			for param, result in results:
-				xss_status, xss_score, xss_attack, xss_desc, sqli_status, sqli_score, sqli_attack, sqli_desc, ssti_status, ssti_score, ssti_attack, ssti_desc, xss_payload = result  # <-- NEW
+				xss_status, xss_score, xss_attack, xss_desc, sqli_status, sqli_score, sqli_attack, sqli_desc, ssti_status, ssti_score, ssti_attack, ssti_desc, xss_payload = result
 				
 				resultxss.append(xss_status)
 				resultsqli.append(sqli_status)
 				resultssti.append(ssti_status)
 				
+				xssreqresp.append(xss_attack)
+				xss_description.append(xss_desc)
+				xss_payloads.append(xss_payload)
 				if xss_attack:
-					xssreqresp.append(xss_attack)
-					xss_description.append(xss_desc)
-					xss_payloads.append(xss_payload)  # <-- NEW
 					xssflag = self.checkBetterScore(xss_score, xssflag)
 				
+				sqlireqresp.append(sqli_attack)
+				sqli_description.append(sqli_desc)
 				if sqli_attack:
-					sqlireqresp.append(sqli_attack)
-					sqli_description.append(sqli_desc)
 					sqliflag = self.checkBetterScore(sqli_score, sqliflag)
 				
+				sstireqresp.append(ssti_attack)
+				ssti_description.append(ssti_desc)
 				if ssti_attack:
-					sstireqresp.append(ssti_attack)
-					ssti_description.append(ssti_desc)
 					sstiflag = self.checkBetterScore(ssti_score, sstiflag)
 
 			if self.xsscheck.isSelected():
@@ -1374,7 +1374,7 @@ class mouseclick(MouseAdapter):
 			url = logEntry._url.toString()
 			for i in range(len(parameter)):
 				if str(self.path.getParent()) == "Server Side Template Injection":
-					if str(self.path) == parameter[i].getName():
+					if str(self.path) == parameter[i].getName() and sstireqresp[i] is not None:
 						self._extender.textfield.setText("")
 						response = sstireqresp[i].getResponse()
 						confidence = self.checkConfidence(logEntry._resultssti[i])
@@ -1390,15 +1390,14 @@ class mouseclick(MouseAdapter):
 						self._extender._requestViewer.setMessage(sstireqresp[i].getRequest(), True)
 						self._extender._responseViewer.setMessage(sstireqresp[i].getResponse(), False)
 						self._extender._currentlyDisplayedItem = sstireqresp[i]
-						self._extender._texteditor.setText(sstireqresp[i].getResponse())
-						response_str = self._extender._helpers.bytesToString(response)
-						for ssti_out in self._extender.expected_output:
-							if ssti_out in response_str:
-								self._extender._texteditor.setSearchExpression(ssti_out)
-								break
+						body_bytes = self._extender._get_response_body(response)
+						if body_bytes is not None:
+							body_str = self._extender._helpers.bytesToString(body_bytes)
+							marker = "ssti_rand_49" if "ssti_rand_49" in body_str else "ssti_rand_"
+							self._extender._responseViewer.setSearchExpression(self._extender._helpers.stringToBytes(marker))
 										
 				elif str(self.path.getParent()) == "Cross-Site-Scripting":
-					if str(self.path) == parameter[i].getName():
+					if str(self.path) == parameter[i].getName() and xssreqresp[i] is not None:
 						self._extender.textfield.setText("")
 						response = xssreqresp[i].getResponse()
 						content_resp = self._extender._helpers.analyzeResponse(response)
@@ -1422,7 +1421,10 @@ class mouseclick(MouseAdapter):
 						self._extender._responseViewer.setMessage(xssreqresp[i].getResponse(), False)
 						self._extender._currentlyDisplayedItem = xssreqresp[i]
 						self._extender._texteditor.setText(xssreqresp[i].getResponse())
-						self._extender._texteditor.setSearchExpression("testtest")
+						payload = logEntry._xss_payloads[i] if i < len(logEntry._xss_payloads) else ""
+						marker_match = search(r"XSS_MARKER_\d+_\d+_", payload) if payload else None
+						if marker_match:
+							self._extender._responseViewer.setSearchExpression(self._extender._helpers.stringToBytes(marker_match.group(0)))
 						self._extender.payloadEditor.setText("")
 						if i < len(logEntry._xss_payloads):
 							payload = logEntry._xss_payloads[i]
@@ -1436,7 +1438,7 @@ class mouseclick(MouseAdapter):
 							self._extender.payloadEditor.setText("No payload available.")
 							self._extender.copyButton.setEnabled(False)
 				elif str(self.path.getParent()) == "SQL Injection":
-					if str(self.path) == parameter[i].getName():
+					if str(self.path) == parameter[i].getName() and sqlireqresp[i] is not None:
 						self._extender.textfield.setText("")
 						confidence = self.checkConfidence(logEntry._resultsqli[i])
 						self._extender.kit.insertHTML(self._extender.doc, self._extender.doc.getLength(), "<h1>"+str(self.path.getParent())+"</h1>", 0, 0, None)
@@ -1456,10 +1458,8 @@ class mouseclick(MouseAdapter):
 						response_str = self._extender._helpers.bytesToString(response)
 						for error in self._extender.error_array:
 							if error in response_str:
-								self._extender._texteditor.setSearchExpression(error)
+								self._extender._responseViewer.setSearchExpression(self._extender._helpers.stringToBytes(error))
 								break
-							else:
-								pass
 
 	# Color of Confidence in Description
 	def checkConfidence(self, value):
