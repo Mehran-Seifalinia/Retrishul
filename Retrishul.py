@@ -701,53 +701,54 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IMessageEditorController,
 				attack_response_str = self._helpers.bytesToString(attack_response)
 				decoded_attack = self._helpers.urlDecode(attack_response_str)
 
-				# Check if marker is reflected RAW
-				if unique_marker in attack_response_str:
-					# Now check if critical characters in the payload are also raw
-					# Extract the payload without the marker
-					clean_payload = final_payload.replace(unique_marker, "")
-					
-					# Determine which critical chars are needed for this payload
-					critical_chars = set()
-					if '<' in clean_payload:
-						critical_chars.add('<')
-					if '>' in clean_payload:
-						critical_chars.add('>')
-					if '"' in clean_payload:
-						critical_chars.add('"')
-					if "'" in clean_payload:
-						critical_chars.add("'")
-					
-					# Check if all critical chars are raw (not entity)
-					all_critical_raw = True
-					for c in critical_chars:
-						if c not in raw_chars:
-							all_critical_raw = False
-							break
-					
-					if not all_critical_raw:
-						# Critical chars are encoded, payload won't execute
-						continue
-					
-					# Success: marker and critical chars are all raw
-					score_increment = 2
-					desc = "Payload <b>%s</b> reflected successfully with marker <b>%s</b>." % (
-						self._helpers.urlDecode(clean_payload),
-						unique_marker
-					)
-					if context_info['context'] in ['QUOTED_ATTR', 'UNQUOTED_ATTR', 'SCRIPT_BLOCK']:
-						score_increment += 1
-					if "alert" in final_payload and "alert" in decoded_attack:
-						score_increment += 1
+				# Find all positions of the marker and verify the FULL payload is reflected verbatim in an executable context
+				marker_positions = []
+				search_start = 0
+				while True:
+					p = attack_response_str.find(unique_marker, search_start)
+					if p == -1:
+						break
+					marker_positions.append(p)
+					search_start = p + 1
 
-					best_score += max(1, score_increment)
-					if score_increment >= 2 and best_attack is None:
-						best_attack = attack
-						best_desc = desc
-						best_payload = final_payload
-				else:
-					# Marker not raw, may be entity-encoded
+				if not marker_positions:
 					continue
+
+				exploitable = False
+				payload_offset = final_payload.find(unique_marker)
+				for mpos in marker_positions:
+					if self._is_in_json_data_block(attack_response_str, mpos):
+						continue
+					payload_start = mpos - payload_offset
+					payload_end = payload_start + len(final_payload)
+					if payload_start < 0 or payload_end > len(attack_response_str):
+						continue
+					if attack_response_str[payload_start:payload_end] != final_payload:
+						continue
+					ctx = self._detect_context(attack_response_str, mpos)
+					if ctx['context'] in ['TEXT_NODE', 'QUOTED_ATTR', 'UNQUOTED_ATTR', 'SCRIPT_BLOCK']:
+						exploitable = True
+						break
+
+				if not exploitable:
+					continue
+
+				clean_payload = final_payload.replace(unique_marker, "")
+				score_increment = 2
+				desc = "Payload <b>%s</b> reflected successfully with marker <b>%s</b>." % (
+					self._helpers.urlDecode(clean_payload),
+					unique_marker
+				)
+				if context_info['context'] in ['QUOTED_ATTR', 'UNQUOTED_ATTR', 'SCRIPT_BLOCK']:
+					score_increment += 1
+				if "alert" in final_payload and "alert" in decoded_attack:
+					score_increment += 1
+
+				best_score += max(1, score_increment)
+				if score_increment >= 2 and best_attack is None:
+					best_attack = attack
+					best_desc = desc
+					best_payload = final_payload
 
 		# Determine final status
 		if best_score >= 4:
